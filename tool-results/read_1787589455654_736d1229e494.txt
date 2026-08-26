@@ -1,0 +1,838 @@
+     1→'use client'
+     2→
+     3→import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+     4→import dynamic from 'next/dynamic'
+     5→import L from 'leaflet'
+     6→import 'leaflet/dist/leaflet.css'
+     7→import {
+     8→  MapPin,
+     9→  Search,
+    10→  Layers,
+    11→  Filter,
+    12→  X,
+    13→  Building2,
+    14→  Calendar,
+    15→  Ruler,
+    16→  User,
+    17→  Maximize2,
+    18→  Loader2,
+    19→  LandPlot,
+    20→  CheckCircle2,
+    21→  LocateFixed,
+    22→} from 'lucide-react'
+    23→
+    24→import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+    25→import { Input } from '@/components/ui/input'
+    26→import { Button } from '@/components/ui/button'
+    27→import { Badge } from '@/components/ui/badge'
+    28→import {
+    29→  Select,
+    30→  SelectContent,
+    31→  SelectItem,
+    32→  SelectTrigger,
+    33→  SelectValue,
+    34→} from '@/components/ui/select'
+    35→import {
+    36→  Dialog,
+    37→  DialogContent,
+    38→  DialogHeader,
+    39→  DialogTitle,
+    40→  DialogDescription,
+    41→} from '@/components/ui/dialog'
+    42→import { ScrollArea } from '@/components/ui/scroll-area'
+    43→import { cn } from '@/lib/utils'
+    44→import { formatDate, STATUTS, type StatutKey } from '@/lib/constants'
+    45→import { StatusBadge } from './StatusBadge'
+    46→
+    47→// ----------------------------------------------------------------------------
+    48→// Types
+    49→// ----------------------------------------------------------------------------
+    50→interface OperationHistory {
+    51→  id: string
+    52→  date: string
+    53→  typeOperation: string
+    54→  geometreNom: string
+    55→  statut: string
+    56→  details?: string | null
+    57→}
+    58→
+    59→interface Parcelle {
+    60→  id: string
+    61→  reference: string
+    62→  superficie: number
+    63→  commune: string
+    64→  quartier?: string | null
+    65→  proprietaire?: string | null
+    66→  geometry: string // GeoJSON string
+    67→  centerLat: number
+    68→  centerLng: number
+    69→  operationType?: string | null
+    70→  dateOperation?: string | null
+    71→  statut: string
+    72→  geometre?: { user?: { name?: string | null } | null } | null
+    73→  operations?: OperationHistory[]
+    74→}
+    75→
+    76→// ----------------------------------------------------------------------------
+    77→// Fix Leaflet default marker icons (unpkg CDN)
+    78→// ----------------------------------------------------------------------------
+    79→delete (L.Icon.Default.prototype as any)._getIconUrl
+    80→L.Icon.Default.mergeOptions({
+    81→  iconRetinaUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png',
+    82→  iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
+    83→  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+    84→})
+    85→
+    86→// ----------------------------------------------------------------------------
+    87→// Helpers
+    88→// ----------------------------------------------------------------------------
+    89→function parseGeometry(geometryStr: string): GeoJSON.Geometry | null {
+    90→  try {
+    91→    const parsed = JSON.parse(geometryStr)
+    92→    if (parsed && (parsed.type || parsed.coordinates)) return parsed as GeoJSON.Geometry
+    93→    return null
+    94→  } catch {
+    95→    return null
+    96→  }
+    97→}
+    98→
+    99→function buildPopupHtml(p: Parcelle): string {
+   100→  const s = STATUTS[p.statut as StatutKey] || { label: p.statut }
+   101→  return `
+   102→    <div style="min-width:220px;max-width:280px;font-family:inherit;">
+   103→      <div style="font-weight:600;font-size:13px;color:#0f172a;margin-bottom:6px;display:flex;align-items:center;gap:6px;">
+   104→        <span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;background:#d1fae5;color:#047857;font-size:11px;">${p.reference.slice(0, 4)}</span>
+   105→        Parcelle ${escapeHtml(p.reference)}
+   106→      </div>
+   107→      <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:12px;color:#334155;">
+   108→        <span style="color:#64748b;">Superficie</span><span style="font-weight:500;">${p.superficie.toLocaleString('fr-FR')} m²</span>
+   109→        <span style="color:#64748b;">Commune</span><span style="font-weight:500;">${escapeHtml(p.commune)}</span>
+   110→        ${p.quartier ? `<span style="color:#64748b;">Quartier</span><span style="font-weight:500;">${escapeHtml(p.quartier)}</span>` : ''}
+   111→        <span style="color:#64748b;">Opération</span><span style="font-weight:500;">${escapeHtml(p.operationType || '-')}</span>
+   112→        <span style="color:#64748b;">Géomètre</span><span style="font-weight:500;">${escapeHtml(p.geometre?.user?.name || '-')}</span>
+   113→        <span style="color:#64748b;">Date</span><span style="font-weight:500;">${p.dateOperation ? formatDate(p.dateOperation) : '-'}</span>
+   114→        <span style="color:#64748b;">Statut</span><span style="font-weight:500;">${escapeHtml(s.label)}</span>
+   115→      </div>
+   116→    </div>
+   117→  `
+   118→}
+   119→
+   120→function escapeHtml(s: string): string {
+   121→  return s
+   122→    .replace(/&/g, '&amp;')
+   123→    .replace(/</g, '&lt;')
+   124→    .replace(/>/g, '&gt;')
+   125→    .replace(/"/g, '&quot;')
+   126→    .replace(/'/g, '&#39;')
+   127→}
+   128→
+   129→// ----------------------------------------------------------------------------
+   130→// Inner component (real implementation, SSR disabled)
+   131→// ----------------------------------------------------------------------------
+   132→function GeoportalInner() {
+   133→  const [parcelles, setParcelles] = useState<Parcelle[]>([])
+   134→  const [loading, setLoading] = useState(true)
+   135→  const [error, setError] = useState<string | null>(null)
+   136→
+   137→  const [search, setSearch] = useState('')
+   138→  const [debouncedSearch, setDebouncedSearch] = useState('')
+   139→  const [communeFilter, setCommuneFilter] = useState<string>('all')
+   140→
+   141→  const [selectedParcelle, setSelectedParcelle] = useState<Parcelle | null>(null)
+   142→  const [detailOpen, setDetailOpen] = useState(false)
+   143→
+   144→  // Leaflet refs
+   145→  const mapContainerRef = useRef<HTMLDivElement | null>(null)
+   146→  const mapRef = useRef<L.Map | null>(null)
+   147→  const parcelsLayerRef = useRef<L.LayerGroup | null>(null)
+   148→  const layerRefsMap = useRef<Map<string, L.Polygon>>(new Map())
+   149→  const selectedIdRef = useRef<string | null>(null)
+   150→
+   151→  // Debounce search input
+   152→  useEffect(() => {
+   153→    const t = setTimeout(() => setDebouncedSearch(search.trim()), 350)
+   154→    return () => clearTimeout(t)
+   155→  }, [search])
+   156→
+   157→  // Fetch parcelles
+   158→  useEffect(() => {
+   159→    let cancelled = false
+   160→    const controller = new AbortController()
+   161→    const params = new URLSearchParams()
+   162→    if (debouncedSearch) params.set('search', debouncedSearch)
+   163→    if (communeFilter && communeFilter !== 'all') params.set('commune', communeFilter)
+   164→    params.set('limit', '500')
+   165→
+   166→    fetch(`/api/parcelles?${params.toString()}`, { signal: controller.signal })
+   167→      .then((r) => {
+   168→        if (!r.ok) throw new Error('HTTP ' + r.status)
+   169→        return r.json()
+   170→      })
+   171→      .then((data: { parcelles: Parcelle[] }) => {
+   172→        if (cancelled) return
+   173→        setParcelles(data.parcelles || [])
+   174→        setError(null)
+   175→      })
+   176→      .catch((e) => {
+   177→        if (cancelled || e?.name === 'AbortError') return
+   178→        console.error(e)
+   179→        setError('Impossible de charger les parcelles.')
+   180→        setParcelles([])
+   181→      })
+   182→      .finally(() => !cancelled && setLoading(false))
+   183→
+   184→    return () => {
+   185→      cancelled = true
+   186→      controller.abort()
+   187→    }
+   188→  }, [debouncedSearch, communeFilter])
+   189→
+   190→  // Build list of communes from all parcelles (independent of current filter would be ideal,
+   191→  // but for UX simplicity we derive from current dataset)
+   192→  const communes = useMemo(() => {
+   193→    const set = new Set<string>()
+   194→    parcelles.forEach((p) => p.commune && set.add(p.commune))
+   195→    return Array.from(set).sort((a, b) => a.localeCompare(b))
+   196→  }, [parcelles])
+   197→
+   198→  // Stats
+   199→  const stats = useMemo(() => {
+   200→    const total = parcelles.length
+   201→    const totalCommunes = new Set(parcelles.map((p) => p.commune).filter(Boolean)).size
+   202→    const traites = parcelles.filter((p) => p.statut === 'TRAITE' || p.statut === 'VALIDE').length
+   203→    return { total, totalCommunes, traites }
+   204→  }, [parcelles])
+   205→
+   206→  // Fly to a parcelle, open its popup, and open detail panel
+   207→  const selectParcelle = useCallback((p: Parcelle) => {
+   208→    setSelectedParcelle(p)
+   209→    setDetailOpen(true)
+   210→
+   211→    const map = mapRef.current
+   212→    if (!map) return
+   213→    const target: L.LatLngExpression = [p.centerLat, p.centerLng]
+   214→    map.flyTo(target, Math.max(map.getZoom(), 15), { duration: 0.8 })
+   215→
+   216→    // open popup on the layer if possible
+   217→    const layer = layerRefsMap.current.get(p.id)
+   218→    if (layer) {
+   219→      try {
+   220→        ;(layer as any).openPopup?.()
+   221→      } catch {
+   222→        /* ignore */
+   223→      }
+   224→    }
+   225→  }, [])
+   226→
+   227→  const focusParcelleOnly = useCallback((p: Parcelle) => {
+   228→    const map = mapRef.current
+   229→    if (!map) return
+   230→    map.flyTo([p.centerLat, p.centerLng], Math.max(map.getZoom(), 15), { duration: 0.8 })
+   231→    const layer = layerRefsMap.current.get(p.id)
+   232→    if (layer) {
+   233→      try {
+   234→        ;(layer as any).openPopup?.()
+   235→      } catch {
+   236→        /* ignore */
+   237→      }
+   238→    }
+   239→  }, [])
+   240→
+   241→  // Initialize Leaflet map once
+   242→  useEffect(() => {
+   243→    if (!mapContainerRef.current || mapRef.current) return
+   244→
+   245→    const map = L.map(mapContainerRef.current, {
+   246→      center: [8.5, 0.8],
+   247→      zoom: 7,
+   248→      scrollWheelZoom: true,
+   249→      zoomControl: true,
+   250→    })
+   251→
+   252→    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+   253→      attribution: '© OpenStreetMap contributeurs',
+   254→      maxZoom: 19,
+   255→    }).addTo(map)
+   256→
+   257→    const parcelsLayer = L.layerGroup().addTo(map)
+   258→    parcelsLayerRef.current = parcelsLayer
+   259→    mapRef.current = map
+   260→
+   261→    // Cleanup on unmount
+   262→    return () => {
+   263→      map.remove()
+   264→      mapRef.current = null
+   265→      parcelsLayerRef.current = null
+   266→      layerRefsMap.current.clear()
+   267→    }
+   268→  }, [])
+   269→
+   270→  // Re-render parcelle polygons whenever data changes
+   271→  useEffect(() => {
+   272→    const map = mapRef.current
+   273→    const layerGroup = parcelsLayerRef.current
+   274→    if (!map || !layerGroup) return
+   275→
+   276→    // Clear existing
+   277→    layerGroup.clearLayers()
+   278→    layerRefsMap.current.clear()
+   279→
+   280→    const bounds: L.LatLngBounds | null = null
+   281→    let hasValidGeometry = false
+   282→    const allBounds = L.latLngBounds([] as L.LatLngExpression[])
+   283→
+   284→    parcelles.forEach((p) => {
+   285→      const geom = parseGeometry(p.geometry)
+   286→      if (!geom) {
+   287→        // Fallback: place a marker at center
+   288→        const marker = L.circleMarker([p.centerLat, p.centerLng], {
+   289→          radius: 5,
+   290→          color: '#059669',
+   291→          fillColor: '#10b981',
+   292→          fillOpacity: 0.9,
+   293→          weight: 2,
+   294→        })
+   295→        marker.bindPopup(buildPopupHtml(p))
+   296→        marker.on('click', () => {
+   297→          selectParcelle(p)
+   298→        })
+   299→        marker.addTo(layerGroup)
+   300→        layerRefsMap.current.set(p.id, marker as unknown as L.Polygon)
+   301→        allBounds.extend([p.centerLat, p.centerLng])
+   302→        hasValidGeometry = true
+   303→        return
+   304→      }
+   305→
+   306→      const isSelected = selectedIdRef.current === p.id
+   307→      const polygon = L.geoJSON(geom, {
+   308→        style: {
+   309→          color: isSelected ? '#dc2626' : '#059669',
+   310→          weight: isSelected ? 3 : 2,
+   311→          fillColor: isSelected ? '#ef4444' : '#10b981',
+   312→          fillOpacity: isSelected ? 0.45 : 0.25,
+   313→        },
+   314→        pointToLayer: (_f, latlng) =>
+   315→          L.circleMarker(latlng, {
+   316→            radius: 5,
+   317→            color: isSelected ? '#dc2626' : '#059669',
+   318→            fillColor: isSelected ? '#ef4444' : '#10b981',
+   319→            fillOpacity: 0.9,
+   320→            weight: 2,
+   321→          }),
+   322→      }) as unknown as L.Polygon & { getBounds: () => L.LatLngBounds }
+   323→
+   324→      polygon.bindPopup(buildPopupHtml(p))
+   325→      polygon.on('click', () => {
+   326→        selectParcelle(p)
+   327→      })
+   328→
+   329→      polygon.addTo(layerGroup)
+   330→      // store first sub-layer for restyling / bounds
+   331→      layerRefsMap.current.set(p.id, polygon)
+   332→
+   333→      try {
+   334→        const b = polygon.getBounds()
+   335→        if (b && b.isValid()) {
+   336→          allBounds.extend(b)
+   337→          hasValidGeometry = true
+   338→        }
+   339→      } catch {
+   340→        /* ignore */
+   341→      }
+   342→    })
+   343→
+   344→    void bounds
+   345→    // Fit bounds to show all parcelles (only if there are some and not too many for performance)
+   346→    if (hasValidGeometry && allBounds.isValid() && parcelles.length > 0) {
+   347→      try {
+   348→        map.fitBounds(allBounds, { padding: [40, 40], maxZoom: 15 })
+   349→      } catch {
+   350→        /* ignore */
+   351→      }
+   352→    }
+   353→  }, [parcelles])
+   354→
+   355→  // Restyle selected parcelle when selectedParcelle changes
+   356→  useEffect(() => {
+   357→    selectedIdRef.current = selectedParcelle?.id ?? null
+   358→    layerRefsMap.current.forEach((layer, id) => {
+   359→      const isSelected = id === selectedParcelle?.id
+   360→      try {
+   361→        ;(layer as any).setStyle?.({
+   362→          color: isSelected ? '#dc2626' : '#059669',
+   363→          weight: isSelected ? 3 : 2,
+   364→          fillColor: isSelected ? '#ef4444' : '#10b981',
+   365→          fillOpacity: isSelected ? 0.45 : 0.25,
+   366→        })
+   367→      } catch {
+   368→        /* ignore */
+   369→      }
+   370→    })
+   371→  }, [selectedParcelle])
+   372→
+   373→  const handleClearFilters = () => {
+   374→    setSearch('')
+   375→    setCommuneFilter('all')
+   376→    setLoading(true)
+   377→    setError(null)
+   378→  }
+   379→
+   380→  return (
+   381→    <div className="space-y-6">
+   382→      {/* Header */}
+   383→      <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+   384→        <div>
+   385→          <div className="flex items-center gap-2.5">
+   386→            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-sm">
+   387→              <LandPlot className="h-5 w-5" />
+   388→            </div>
+   389→            <div>
+   390→              <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+   391→                Géoportail Cadastral
+   392→              </h1>
+   393→              <p className="text-sm text-slate-500">
+   394→                Visualisation interactive des parcelles géoréférencées du Togo
+   395→              </p>
+   396→            </div>
+   397→          </div>
+   398→        </div>
+   399→        <div className="flex items-center gap-2 text-xs text-slate-500">
+   400→          <Layers className="h-4 w-4" />
+   401→          <span>Fond de carte : OpenStreetMap</span>
+   402→        </div>
+   403→      </div>
+   404→
+   405→      {/* Stats row */}
+   406→      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+   407→        <StatCard
+   408→          icon={<LandPlot className="h-4 w-4" />}
+   409→          label="Parcelles affichées"
+   410→          value={stats.total}
+   411→          accent="emerald"
+   412→          loading={loading}
+   413→        />
+   414→        <StatCard
+   415→          icon={<Building2 className="h-4 w-4" />}
+   416→          label="Communes couvertes"
+   417→          value={stats.totalCommunes}
+   418→          accent="teal"
+   419→          loading={loading}
+   420→        />
+   421→        <StatCard
+   422→          icon={<CheckCircle2 className="h-4 w-4" />}
+   423→          label="Parcelles traitées / validées"
+   424→          value={stats.traites}
+   425→          accent="green"
+   426→          loading={loading}
+   427→        />
+   428→      </div>
+   429→
+   430→      {/* Search & filter bar */}
+   431→      <Card className="border-slate-200 shadow-sm">
+   432→        <CardContent className="p-4">
+   433→          <div className="flex flex-col md:flex-row gap-3">
+   434→            <div className="relative flex-1">
+   435→              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+   436→              <Input
+   437→                placeholder="Rechercher par référence, propriétaire, commune ou quartier…"
+   438→                value={search}
+   439→                onChange={(e) => {
+   440→                  setSearch(e.target.value)
+   441→                  setLoading(true)
+   442→                  setError(null)
+   443→                }}
+   444→                className="pl-9 bg-white"
+   445→              />
+   446→            </div>
+   447→            <div className="flex items-center gap-2">
+   448→              <Filter className="h-4 w-4 text-slate-400 hidden sm:block" />
+   449→              <Select
+   450→                value={communeFilter}
+   451→                onValueChange={(v) => {
+   452→                  setCommuneFilter(v)
+   453→                  setLoading(true)
+   454→                  setError(null)
+   455→                }}
+   456→              >
+   457→                <SelectTrigger className="w-full md:w-60 bg-white">
+   458→                  <SelectValue placeholder="Toutes les communes" />
+   459→                </SelectTrigger>
+   460→                <SelectContent>
+   461→                  <SelectItem value="all">Toutes les communes</SelectItem>
+   462→                  {communes.map((c) => (
+   463→                    <SelectItem key={c} value={c}>
+   464→                      {c}
+   465→                    </SelectItem>
+   466→                  ))}
+   467→                </SelectContent>
+   468→              </Select>
+   469→              {(search || communeFilter !== 'all') && (
+   470→                <Button
+   471→                  variant="outline"
+   472→                  size="icon"
+   473→                  onClick={handleClearFilters}
+   474→                  title="Réinitialiser les filtres"
+   475→                >
+   476→                  <X className="h-4 w-4" />
+   477→                </Button>
+   478→              )}
+   479→            </div>
+   480→          </div>
+   481→        </CardContent>
+   482→      </Card>
+   483→
+   484→      {/* Map + List grid */}
+   485→      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+   486→        {/* Map */}
+   487→        <Card className="lg:col-span-2 border-slate-200 shadow-sm overflow-hidden">
+   488→          <CardHeader className="pb-3 flex flex-row items-center justify-between space-y-0">
+   489→            <CardTitle className="text-base font-medium text-slate-700 flex items-center gap-2">
+   490→              <MapPin className="h-4 w-4 text-emerald-600" />
+   491→              Carte interactive
+   492→            </CardTitle>
+   493→            <Badge variant="outline" className="text-slate-500 font-normal">
+   494→              {parcelles.length} parcelle{parcelles.length > 1 ? 's' : ''} affichée
+   495→              {parcelles.length > 1 ? 's' : ''}
+   496→            </Badge>
+   497→          </CardHeader>
+   498→          <CardContent className="p-0">
+   499→            <div className="relative">
+   500→              <div
+   501→                ref={mapContainerRef}
+   502→                className="h-[500px] md:h-[600px] w-full rounded-b-lg border-t border-slate-200 z-0"
+   503→              />
+   504→              {loading && (
+   505→                <div className="absolute inset-0 flex items-center justify-center bg-white/60 backdrop-blur-sm rounded-b-lg">
+   506→                  <div className="flex flex-col items-center gap-2 text-slate-600">
+   507→                    <Loader2 className="h-6 w-6 animate-spin text-emerald-600" />
+   508→                    <span className="text-sm font-medium">Chargement des parcelles…</span>
+   509→                  </div>
+   510→                </div>
+   511→              )}
+   512→              {!loading && parcelles.length === 0 && !error && (
+   513→                <div className="absolute inset-0 flex items-center justify-center bg-white/70 backdrop-blur-sm rounded-b-lg pointer-events-none">
+   514→                  <div className="flex flex-col items-center gap-2 text-slate-500">
+   515→                    <MapPin className="h-8 w-8 opacity-40" />
+   516→                    <span className="text-sm font-medium">Aucune parcelle trouvée</span>
+   517→                  </div>
+   518→                </div>
+   519→              )}
+   520→              {error && (
+   521→                <div className="absolute inset-0 flex items-center justify-center bg-white/70 backdrop-blur-sm rounded-b-lg">
+   522→                  <span className="text-sm text-red-600 font-medium">{error}</span>
+   523→                </div>
+   524→              )}
+   525→            </div>
+   526→          </CardContent>
+   527→        </Card>
+   528→
+   529→        {/* Parcelle list */}
+   530→        <Card className="border-slate-200 shadow-sm flex flex-col max-h-[660px]">
+   531→          <CardHeader className="pb-3 flex flex-row items-center justify-between space-y-0">
+   532→            <CardTitle className="text-base font-medium text-slate-700 flex items-center gap-2">
+   533→              <Building2 className="h-4 w-4 text-emerald-600" />
+   534→              Liste des parcelles
+   535→            </CardTitle>
+   536→            <Badge variant="secondary" className="bg-emerald-50 text-emerald-700 border-emerald-200">
+   537→              {parcelles.length}
+   538→            </Badge>
+   539→          </CardHeader>
+   540→          <CardContent className="p-0 flex-1 overflow-hidden">
+   541→            <ScrollArea className="h-[560px]">
+   542→              {loading && (
+   543→                <div className="flex flex-col items-center gap-2 py-12 text-slate-500">
+   544→                  <Loader2 className="h-5 w-5 animate-spin text-emerald-600" />
+   545→                  <span className="text-xs">Chargement…</span>
+   546→                </div>
+   547→              )}
+   548→              {!loading && parcelles.length === 0 && (
+   549→                <div className="flex flex-col items-center gap-2 py-12 text-slate-400 px-6 text-center">
+   550→                  <Building2 className="h-8 w-8 opacity-40" />
+   551→                  <span className="text-sm">Aucune parcelle ne correspond à votre recherche.</span>
+   552→                </div>
+   553→              )}
+   554→              <ul className="divide-y divide-slate-100">
+   555→                {parcelles.map((p) => (
+   556→                  <li key={p.id}>
+   557→                    <button
+   558→                      type="button"
+   559→                      onClick={() => focusParcelleOnly(p)}
+   560→                      onDoubleClick={() => selectParcelle(p)}
+   561→                      className={cn(
+   562→                        'w-full text-left px-4 py-3 hover:bg-emerald-50/60 transition-colors group focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40',
+   563→                        selectedParcelle?.id === p.id && 'bg-emerald-50'
+   564→                      )}
+   565→                    >
+   566→                      <div className="flex items-start justify-between gap-2">
+   567→                        <div className="min-w-0 flex-1">
+   568→                          <div className="flex items-center gap-2">
+   569→                            <span className="font-mono text-sm font-semibold text-slate-800 truncate">
+   570→                              {p.reference}
+   571→                            </span>
+   572→                            <LocateFixed className="h-3 w-3 text-slate-300 group-hover:text-emerald-500 transition-colors" />
+   573→                          </div>
+   574→                          <div className="mt-0.5 flex items-center gap-1 text-xs text-slate-500">
+   575→                            <MapPin className="h-3 w-3 shrink-0" />
+   576→                            <span className="truncate">
+   577→                              {p.commune}
+   578→                              {p.quartier ? ` · ${p.quartier}` : ''}
+   579→                            </span>
+   580→                          </div>
+   581→                          <div className="mt-1 flex items-center gap-3 text-[11px] text-slate-400">
+   582→                            <span className="inline-flex items-center gap-1">
+   583→                              <Ruler className="h-3 w-3" />
+   584→                              {p.superficie.toLocaleString('fr-FR')} m²
+   585→                            </span>
+   586→                            {p.operationType && (
+   587→                              <span className="inline-flex items-center gap-1 truncate">
+   588→                                <Layers className="h-3 w-3" />
+   589→                                <span className="truncate">{p.operationType}</span>
+   590→                              </span>
+   591→                            )}
+   592→                          </div>
+   593→                        </div>
+   594→                        <StatusBadge statut={p.statut} className="shrink-0" />
+   595→                      </div>
+   596→                      <div className="mt-1.5 flex items-center justify-between">
+   597→                        <span className="text-[11px] text-slate-400 inline-flex items-center gap-1">
+   598→                          <User className="h-3 w-3" />
+   599→                          {p.geometre?.user?.name || '—'}
+   600→                        </span>
+   601→                        <span
+   602→                          role="button"
+   603→                          tabIndex={0}
+   604→                          onClick={(e) => {
+   605→                            e.stopPropagation()
+   606→                            selectParcelle(p)
+   607→                          }}
+   608→                          onKeyDown={(e) => {
+   609→                            if (e.key === 'Enter' || e.key === ' ') {
+   610→                              e.preventDefault()
+   611→                              e.stopPropagation()
+   612→                              selectParcelle(p)
+   613→                            }
+   614→                          }}
+   615→                          className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 hover:text-emerald-800 cursor-pointer"
+   616→                        >
+   617→                          <Maximize2 className="h-3 w-3" />
+   618→                          Détails
+   619→                        </span>
+   620→                      </div>
+   621→                    </button>
+   622→                  </li>
+   623→                ))}
+   624→              </ul>
+   625→            </ScrollArea>
+   626→          </CardContent>
+   627→        </Card>
+   628→      </div>
+   629→
+   630→      {/* Detail dialog */}
+   631→      <Dialog open={detailOpen} onOpenChange={setDetailOpen}>
+   632→        <DialogContent className="sm:max-w-2xl">
+   633→          <DialogHeader>
+   634→            <DialogTitle className="flex items-center gap-2 text-slate-900">
+   635→              <LandPlot className="h-5 w-5 text-emerald-600" />
+   636→              Parcelle {selectedParcelle?.reference}
+   637→            </DialogTitle>
+   638→            <DialogDescription className="sr-only">
+   639→              Détails de la parcelle {selectedParcelle?.reference}
+   640→            </DialogDescription>
+   641→          </DialogHeader>
+   642→
+   643→          {selectedParcelle && (
+   644→            <div className="space-y-5">
+   645→              {/* Key info grid */}
+   646→              <div className="grid grid-cols-2 gap-3">
+   647→                <DetailItem icon={<Ruler className="h-3.5 w-3.5" />} label="Superficie">
+   648→                  {selectedParcelle.superficie.toLocaleString('fr-FR')} m²
+   649→                </DetailItem>
+   650→                <DetailItem icon={<Building2 className="h-3.5 w-3.5" />} label="Commune">
+   651→                  {selectedParcelle.commune}
+   652→                </DetailItem>
+   653→                <DetailItem icon={<MapPin className="h-3.5 w-3.5" />} label="Quartier">
+   654→                  {selectedParcelle.quartier || '—'}
+   655→                </DetailItem>
+   656→                <DetailItem icon={<User className="h-3.5 w-3.5" />} label="Propriétaire">
+   657→                  {selectedParcelle.proprietaire || '—'}
+   658→                </DetailItem>
+   659→                <DetailItem icon={<Layers className="h-3.5 w-3.5" />} label="Opération">
+   660→                  {selectedParcelle.operationType || '—'}
+   661→                </DetailItem>
+   662→                <DetailItem icon={<User className="h-3.5 w-3.5" />} label="Géomètre">
+   663→                  {selectedParcelle.geometre?.user?.name || '—'}
+   664→                </DetailItem>
+   665→                <DetailItem icon={<Calendar className="h-3.5 w-3.5" />} label="Date d'opération">
+   666→                  {selectedParcelle.dateOperation ? formatDate(selectedParcelle.dateOperation) : '—'}
+   667→                </DetailItem>
+   668→                <DetailItem icon={<MapPin className="h-3.5 w-3.5" />} label="Coordonnées (centre)">
+   669→                  {selectedParcelle.centerLat.toFixed(5)}, {selectedParcelle.centerLng.toFixed(5)}
+   670→                </DetailItem>
+   671→              </div>
+   672→
+   673→              {/* Statut */}
+   674→              <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+   675→                <span className="text-xs font-medium text-slate-500 uppercase tracking-wide">
+   676→                  Statut actuel
+   677→                </span>
+   678→                <StatusBadge statut={selectedParcelle.statut} />
+   679→              </div>
+   680→
+   681→              {/* Operations history */}
+   682→              <div>
+   683→                <div className="flex items-center gap-2 mb-2">
+   684→                  <Calendar className="h-4 w-4 text-emerald-600" />
+   685→                  <h4 className="text-sm font-semibold text-slate-800">
+   686→                    Historique des opérations
+   687→                  </h4>
+   688→                  <Badge variant="outline" className="ml-auto text-slate-500 font-normal">
+   689→                    {selectedParcelle.operations?.length ?? 0} opération
+   690→                    {(selectedParcelle.operations?.length ?? 0) > 1 ? 's' : ''}
+   691→                  </Badge>
+   692→                </div>
+   693→                <div className="rounded-lg border border-slate-200 overflow-hidden">
+   694→                  <table className="w-full text-sm">
+   695→                    <thead className="bg-slate-50 text-xs text-slate-500 uppercase tracking-wide">
+   696→                      <tr>
+   697→                        <th className="text-left font-medium px-3 py-2">Date</th>
+   698→                        <th className="text-left font-medium px-3 py-2">Opération</th>
+   699→                        <th className="text-left font-medium px-3 py-2">Géomètre</th>
+   700→                        <th className="text-left font-medium px-3 py-2">Statut</th>
+   701→                      </tr>
+   702→                    </thead>
+   703→                    <tbody className="divide-y divide-slate-100">
+   704→                      {selectedParcelle.operations && selectedParcelle.operations.length > 0 ? (
+   705→                        selectedParcelle.operations.map((op) => (
+   706→                          <tr key={op.id} className="hover:bg-slate-50/60">
+   707→                            <td className="px-3 py-2 text-slate-700 whitespace-nowrap">
+   708→                              {formatDate(op.date)}
+   709→                            </td>
+   710→                            <td className="px-3 py-2 text-slate-700">{op.typeOperation}</td>
+   711→                            <td className="px-3 py-2 text-slate-700">{op.geometreNom || '—'}</td>
+   712→                            <td className="px-3 py-2">
+   713→                              <StatusBadge statut={op.statut} />
+   714→                            </td>
+   715→                          </tr>
+   716→                        ))
+   717→                      ) : (
+   718→                        <tr>
+   719→                          <td colSpan={4} className="px-3 py-6 text-center text-slate-400 text-sm">
+   720→                            Aucune opération enregistrée.
+   721→                          </td>
+   722→                        </tr>
+   723→                      )}
+   724→                    </tbody>
+   725→                  </table>
+   726→                </div>
+   727→              </div>
+   728→
+   729→              {/* Actions */}
+   730→              <div className="flex justify-end gap-2 pt-1">
+   731→                <Button variant="outline" onClick={() => setDetailOpen(false)}>
+   732→                  Fermer
+   733→                </Button>
+   734→                <Button
+   735→                  className="bg-emerald-600 hover:bg-emerald-700 text-white"
+   736→                  onClick={() => {
+   737→                    if (!selectedParcelle) return
+   738→                    focusParcelleOnly(selectedParcelle)
+   739→                    setDetailOpen(false)
+   740→                  }}
+   741→                >
+   742→                  <MapPin className="h-4 w-4" />
+   743→                  Centrer sur la carte
+   744→                </Button>
+   745→              </div>
+   746→            </div>
+   747→          )}
+   748→        </DialogContent>
+   749→      </Dialog>
+   750→    </div>
+   751→  )
+   752→}
+   753→
+   754→// ----------------------------------------------------------------------------
+   755→// Small sub-components
+   756→// ----------------------------------------------------------------------------
+   757→function StatCard({
+   758→  icon,
+   759→  label,
+   760→  value,
+   761→  accent,
+   762→  loading,
+   763→}: {
+   764→  icon: React.ReactNode
+   765→  label: string
+   766→  value: number
+   767→  accent: 'emerald' | 'teal' | 'green'
+   768→  loading?: boolean
+   769→}) {
+   770→  const accents: Record<string, string> = {
+   771→    emerald: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+   772→    teal: 'bg-teal-50 text-teal-700 ring-teal-200',
+   773→    green: 'bg-green-50 text-green-700 ring-green-200',
+   774→  }
+   775→  return (
+   776→    <Card className="border-slate-200 shadow-sm">
+   777→      <CardContent className="p-4 flex items-center gap-4">
+   778→        <div
+   779→          className={cn(
+   780→            'flex h-11 w-11 items-center justify-center rounded-xl ring-1',
+   781→            accents[accent]
+   782→          )}
+   783→        >
+   784→          {icon}
+   785→        </div>
+   786→        <div className="min-w-0">
+   787→          <div className="text-xs font-medium text-slate-500 uppercase tracking-wide">
+   788→            {label}
+   789→          </div>
+   790→          <div className="text-2xl font-semibold text-slate-900 tabular-nums">
+   791→            {loading ? <Loader2 className="h-5 w-5 animate-spin text-slate-400" /> : value}
+   792→          </div>
+   793→        </div>
+   794→      </CardContent>
+   795→    </Card>
+   796→  )
+   797→}
+   798→
+   799→function DetailItem({
+   800→  icon,
+   801→  label,
+   802→  children,
+   803→}: {
+   804→  icon: React.ReactNode
+   805→  label: string
+   806→  children: React.ReactNode
+   807→}) {
+   808→  return (
+   809→    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+   810→      <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-500">
+   811→        <span className="text-slate-400">{icon}</span>
+   812→        {label}
+   813→      </div>
+   814→      <div className="mt-0.5 text-sm font-medium text-slate-800 truncate">{children}</div>
+   815→    </div>
+   816→  )
+   817→}
+   818→
+   819→// ----------------------------------------------------------------------------
+   820→// Dynamic export (SSR disabled) — this is what gets imported elsewhere
+   821→// ----------------------------------------------------------------------------
+   822→export const Geoportal = dynamic(
+   823→  () => Promise.resolve(GeoportalInner),
+   824→  {
+   825→    ssr: false,
+   826→    loading: () => (
+   827→      <div className="h-[600px] flex items-center justify-center bg-slate-50 rounded-lg border border-slate-200">
+   828→        <div className="flex flex-col items-center gap-2 text-slate-500">
+   829→          <Loader2 className="h-6 w-6 animate-spin text-emerald-600" />
+   830→          <span className="text-sm font-medium">Chargement de la carte…</span>
+   831→        </div>
+   832→      </div>
+   833→    ),
+   834→  }
+   835→)
+   836→
+   837→export default Geoportal
+   838→

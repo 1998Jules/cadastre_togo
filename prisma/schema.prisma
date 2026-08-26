@@ -1,0 +1,350 @@
+// GéoCadastre - Plateforme de gestion des dossiers parcellaires
+// Schéma complet : Users, Dossiers, Documents, DXF, Vignettes, Notifications, Audit, Parcelles
+//
+// ─────────────────────────────────────────────────────────────────────────────
+// MIGRATION VERS POSTGRESQL + POSTGIS
+// ─────────────────────────────────────────────────────────────────────────────
+// Ce schéma est compatible PostgreSQL. Pour migrer depuis SQLite :
+//
+// 1. Installer PostgreSQL et l'extension PostGIS :
+//    CREATE EXTENSION IF NOT EXISTS postgis;
+//
+// 2. Modifier la datasource ci-dessous :
+//    provider = "postgresql"
+//    url      = env("DATABASE_URL")
+//
+// 3. Définir DATABASE_URL dans .env :
+//    DATABASE_URL="postgresql://user:password@localhost:5432/geocadastre?schema=public"
+//
+// 4. Pour utiliser les types géographiques natifs PostGIS, remplacer :
+//    geometry  String   // GeoJSON stocké en texte
+//    par :
+//    geometry  Unsupported("geometry")  // type natif PostGIS
+//
+// 5. Exécuter : bun run db:push
+//
+// Avantages de PostgreSQL + PostGIS :
+// - Requêtes spatiales natives (ST_Contains, ST_Intersects, ST_Distance...)
+// - Index spatiaux (GIST) pour des recherches performantes
+// - Stockage optimisé des géométries (Polygon, MultiPolygon, Point...)
+// - Compatible GeoServer pour WMS/WFS
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [postgis]
+}
+
+// ============================================================
+// UTILISATEURS & RÔLES
+// ============================================================
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  password      String
+  name          String
+  role          String   @default("CLIENT") // CLIENT | GEOMETRE | ADMIN | SUPER_ADMIN
+  phone         String?
+  avatar        String?
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  client        Client?
+  geometre      Geometre?
+  dossiers      Dossier[]      @relation("ClientDossiers")
+  notifications Notification[]
+  auditLogs     AuditLog[]
+}
+
+model Client {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  nif       String?  // Numéro d'Identification Fiscale
+  address   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Geometre {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  numeroAgrement String   @unique // Numéro d'agrément officiel
+  cabinet        String?
+  zoneIntervention String?
+  specialite     String?
+  statut         String   @default("ACTIF") // ACTIF | INACTIF | SUSPENDU
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  dossiers       Dossier[]       @relation("GeometreDossiers")
+  parcelles      Parcelle[]
+  vignettes      Vignette[]
+}
+
+// ============================================================
+// DOSSIERS PARCELLAIRES
+// ============================================================
+
+model Dossier {
+  id            String   @id @default(cuid())
+  numero        String   @unique // Numéro du dossier (ex: DOS-2025-001)
+  clientId      String
+  geometreId    String?
+  client        User     @relation("ClientDossiers", fields: [clientId], references: [id])
+  geometre      Geometre? @relation("GeometreDossiers", fields: [geometreId], references: [id])
+
+  // Informations client intégrées
+  clientName    String
+  clientNif     String?
+  clientPhone   String?
+  clientAddress String?
+  clientEmail   String
+
+  // Informations dossier
+  operationTypeId String
+  operationType   OperationType @relation(fields: [operationTypeId], references: [id])
+
+  // Localisation
+  referenceParcelle String?
+  commune            String
+  prefecture         String?
+  canton             String?
+  quartier           String?
+  superficie         Float?
+
+  description   String?
+
+  // Statut du dossier
+  statut        String   @default("BROUILLON")
+  // BROUILLON | SOUMIS | EN_CONTROLE | CORRECTION_DEMANDEE | VALIDE | PRET_DEPOT | DEPOSE | EN_TRAITEMENT | TRAITE | REFUSE
+
+  motifRefus    String?
+  commentaireCorrection String?
+
+  dateSoumission  DateTime?
+  dateValidation  DateTime?
+  dateDepot       DateTime?
+  dateTraitement  DateTime?
+
+  createdAt     DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  documents     Document[]
+  dxfFile       DxfFile[]
+  vignettes     Vignette[]
+  statusHistory StatusHistory[]
+  notifications Notification[]
+  auditLogs     AuditLog[]
+  parcelle      Parcelle?
+}
+
+model OperationType {
+  id          String   @id @default(cuid())
+  code        String   @unique // BORNAGE | MORCELLEMENT | FUSION | LOTISSEMENT | MUTATION | REGULARISATION | AUTRE
+  libelle     String
+  description String?
+  active      Boolean  @default(true)
+  ordre       Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  dossiers    Dossier[]
+}
+
+model Document {
+  id          String   @id @default(cuid())
+  dossierId   String
+  dossier     Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+  documentTypeId String
+  documentType   DocumentType @relation(fields: [documentTypeId], references: [id])
+
+  nom         String
+  fileName    String
+  fileSize    Int?
+  mimeType    String?
+  url         String   // Chemin/URL du fichier (simulé ici)
+
+  auteurId    String?
+  statut      String   @default("EN_ATTENTE") // EN_ATTENTE | VALIDÉ | REJETE
+  vignetteGeneree Boolean @default(false)
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  vignette    Vignette?
+}
+
+model DocumentType {
+  id          String   @id @default(cuid())
+  code        String   @unique // IDENTITE | CERTIFICAT | TITRE_FONCIER | ACTE_PROPRIETE | PLAN | JUSTIFICATIF | AUTRE
+  libelle     String
+  description String?
+  obligatoire Boolean  @default(false)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  documents   Document[]
+}
+
+model DxfFile {
+  id          String   @id @default(cuid())
+  dossierId   String
+  dossier     Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+
+  fileName    String
+  fileSize    Int?
+  layers      String?  // JSON des couches détectées
+  coordSystem String?  // Système de coordonnées
+  geometry    String?  // GeoJSON simplifié pour prévisualisation
+  valid       Boolean  @default(true)
+  errors      String?  // JSON des erreurs détectées
+  parcelleId  String?  // Lien vers parcelle créée
+
+  createdAt   DateTime @default(now())
+}
+
+// ============================================================
+// SYSTÈME DE VIGNETTE
+// ============================================================
+
+model Vignette {
+  id            String   @id @default(cuid())
+  identifiant   String   @unique // Identifiant unique de la vignette (ex: VIG-2025-000001)
+  dossierId     String
+  dossier       Dossier  @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+  documentId    String?  @unique
+  document      Document? @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  geometreId    String
+  geometre      Geometre @relation(fields: [geometreId], references: [id])
+  numeroAgrement String   // Capturé au moment de la génération
+  numeroDossier String
+  dateGeneration DateTime @default(now())
+  qrCode        String?  // Contenu encodé du QR code
+  signature     String?  // Signature numérique simulée
+  active        Boolean  @default(true)
+
+  verifications Verification[]
+}
+
+model Verification {
+  id          String   @id @default(cuid())
+  vignetteId  String
+  vignette    Vignette @relation(fields: [vignetteId], references: [id], onDelete: Cascade)
+  verificateur String? // email ou nom
+  dateVerif   DateTime @default(now())
+  ipAdresse   String?
+  resultat    String   // VALIDE | INVALIDE | EXPIREE
+}
+
+// ============================================================
+// HISTORIQUE & TRAÇABILITÉ
+// ============================================================
+
+model StatusHistory {
+  id          String   @id @default(cuid())
+  dossierId   String
+  dossier     Dossier  @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+  ancienStatut String?
+  nouveauStatut String
+  utilisateurId String?
+  commentaire String?
+  createdAt   DateTime @default(now())
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id])
+  action      String   // CREATE_DOSSIER | UPDATE_DOSSIER | VALIDATE | REFUSE | GENERATE_VIGNETTE | DEPOT_CADASTRE | ...
+  entityType  String   // DOSSIER | DOCUMENT | VIGNETTE | USER | ...
+  entityId    String?
+  oldValue     String? // JSON
+  newValue     String? // JSON
+  ipAddress   String?
+  details     String?
+  createdAt   DateTime @default(now())
+
+  dossier     Dossier? @relation(fields: [dossierId], references: [id])
+  dossierId   String?
+}
+
+// ============================================================
+// NOTIFICATIONS
+// ============================================================
+
+model Notification {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        String   // DOSSIER_RECU | CORRECTION_DEMANDEE | DOSSIER_VALIDE | DOSSIER_REFUSE | DEPOT_EFFECTUE | ...
+  titre       String
+  message     String
+  dossierId   String?
+  dossier     Dossier? @relation(fields: [dossierId], references: [id])
+  lu          Boolean  @default(false)
+  createdAt   DateTime @default(now())
+}
+
+// ============================================================
+// GÉOPORTAIL & PARCELLES
+// ============================================================
+
+model Parcelle {
+  id          String   @id @default(cuid())
+  reference   String   @unique // N° parcelle (ex: 12345)
+  superficie  Float
+  commune     String
+  prefecture  String?
+  canton      String?
+  quartier    String?
+  proprietaire String?
+  geometry    String   // GeoJSON de la géométrie (polygon)
+  centerLat    Float
+  centerLng   Float
+
+  operationType String?
+  geometreId    String?
+  geometre      Geometre? @relation(fields: [geometreId], references: [id])
+
+  dateOperation DateTime?
+  statut       String   @default("VALIDE")
+  dossierId    String?   @unique
+  dossier      Dossier?  @relation(fields: [dossierId], references: [id])
+
+  operations   OperationParcelle[]
+  createdAt    DateTime @default(now())
+}
+
+model OperationParcelle {
+  id          String   @id @default(cuid())
+  parcelleId  String
+  parcelle    Parcelle @relation(fields: [parcelleId], references: [id], onDelete: Cascade)
+  date        DateTime
+  typeOperation String
+  geometreNom String
+  statut      String
+  details     String?
+  createdAt   DateTime @default(now())
+}
+
+// ============================================================
+// PARAMÈTRES SYSTÈME
+// ============================================================
+
+model SystemSetting {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  value       String
+  description String?
+  updatedAt   DateTime @updatedAt
+}
