@@ -162,21 +162,34 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       }
     }
 
-    // Si dépôt Cadastre, créer la parcelle
+    // Si dépôt Cadastre, mettre à jour la parcelle existante ou la créer
     if (action === 'DEPOSER_CADASTRE') {
+      const dxf = await db.dxfFile.findFirst({ where: { dossierId: id } })
+      let geometry: string | null = dxf?.geometry || null
+      let lat = 6.17, lng = 1.35
+
+      if (geometry) {
+        try {
+          const gj = JSON.parse(geometry)
+          const coords = gj.coordinates[0]
+          let sumLat = 0, sumLng = 0
+          coords.forEach((c: number[]) => { sumLng += c[0]; sumLat += c[1] })
+          lat = sumLat / coords.length
+          lng = sumLng / coords.length
+        } catch {}
+      }
+
+      // Si la parcelle existe déjà (créée à l'upload DXF), la mettre à jour
       const existingParcelle = await db.parcelle.findUnique({ where: { dossierId: id } })
-      if (!existingParcelle && dossier.geometreId) {
-        const dxf = await db.dxfFile.findFirst({ where: { dossierId: id } })
-        let geometry = JSON.stringify({ type: 'Polygon', coordinates: [[[0, 0], [0, 0.001], [0.001, 0.001], [0.001, 0], [0, 0]]] })
-        let lat = 6.17, lng = 1.35
-        if (dxf?.geometry) {
-          geometry = dxf.geometry
-          try {
-            const gj = JSON.parse(dxf.geometry)
-            const coords = gj.coordinates[0]
-            coords.forEach((c: [number, number]) => { lng += c[0]; lat += c[1] })
-            lat /= coords.length; lng /= coords.length
-          } catch {}
+      if (existingParcelle) {
+        await db.parcelle.update({
+          where: { id: existingParcelle.id },
+          data: { statut: 'DEPOSE', dateOperation: now },
+        })
+      } else if (dossier.geometreId) {
+        // Créer la parcelle (fallback si pas de DXF valide)
+        if (!geometry) {
+          geometry = JSON.stringify({ type: 'Polygon', coordinates: [[[0, 0], [0, 0.001], [0.001, 0.001], [0.001, 0], [0, 0]]] })
         }
         await db.parcelle.create({
           data: {

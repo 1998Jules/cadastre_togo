@@ -1,45 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { cookies } from 'next/headers'
+import { validateAndParseDxf } from '@/lib/dxf-parser'
 
 async function getSession() {
   const cookieStore = await cookies()
   const s = cookieStore.get('session')
   if (!s?.value) return null
   return db.user.findUnique({ where: { id: s.value }, include: { client: true, geometre: true } })
-}
-
-// Contrôle automatique du fichier DXF
-function validateDxfContent(content: string): { valid: boolean; layers: string[]; errors: string[] } {
-  const errors: string[] = []
-  const contentUpper = content.toUpperCase()
-
-  // Détection des sections
-  if (!contentUpper.includes('SECTION') && !contentUpper.includes('ENTITIES')) {
-    errors.push('Structure DXF invalide : sections SECTION/ENTITIES manquantes')
-  }
-
-  // Extraction des calques réellement utilisés par les entités (code de groupe 8).
-  // Le format DXF alterne strictement ligne de code / ligne de valeur : on parcourt
-  // donc les lignes par paires plutôt que de chercher un "8" isolé (qui pourrait
-  // correspondre à la valeur d'un tout autre code de groupe).
-  const lines = content.split(/\r?\n/).map((l) => l.trim())
-  const layers = new Set<string>()
-  for (let i = 0; i < lines.length - 1; i += 2) {
-    const code = lines[i]
-    const value = lines[i + 1]
-    if (code === '8' && value) layers.add(value)
-  }
-  const layerList = Array.from(layers)
-
-  // Validation : au moins 1 calque réel détecté dans un fichier structurellement valide
-  const minLayers = 1
-  const valid = errors.length === 0 && layerList.length >= minLayers
-  if (layerList.length < minLayers) {
-    errors.push(`Aucun calque détecté dans le fichier DXF (minimum ${minLayers} requis)`)
-  }
-
-  return { valid, layers: layerList, errors }
 }
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -50,8 +18,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     const body = await req.json()
     const { fileName, fileSize, content } = body
 
-    // Contrôles automatiques
-    const maxSize = 50 * 1024 * 1024 // 50 Mo
+    // ── Contrôles basiques ──
+    const maxSize = 50 * 1024 * 1024
     const errors: string[] = []
     let valid = true
 
@@ -64,56 +32,121 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       valid = false
     }
 
-    const ext = fileName?.split('.').pop()?.toUpperCase()
-    if (ext !== 'DXF') {
-      errors.push(`Extension non supportée : ${ext}`)
+    // ── Parsing et validation DXF complet avec UTM 32631 ──
+    let layers: string[] = []
+    let coordSystem = 'INCONNU'
+    let utmValid = false
+    let geometry: string | null = null
+    let centerLat: number | null = null
+    let centerLng: number | null = null
+    let areaM2: number | null = null
+    let vertexCount = 0
+
+    if (content) {
+      const result = validateAndParseDxf(content)
+
+      layers = result.layers
+      coordSystem = result.coordinateSystem
+      utmValid = result.utmValid
+      geometry = result.geojson
+      centerLat = result.centerLat
+      centerLng = result.centerLng
+      areaM2 = result.areaM2
+      vertexCount = result.vertexCount
+
+      if (!result.utmValid) {
+        errors.push(...result.errors)
+        valid = false
+      }
+      if (result.warnings.length > 0) {
+        // les warnings ne bloquent pas
+      }
+
+      if (!result.geojson) {
+        errors.push('Aucune géométrie de polygone n\'a pu être extraite du DXF')
+        valid = false
+      }
+    } else {
+      errors.push('Contenu DXF manquant')
       valid = false
     }
 
-    let layers: string[] = []
-    if (content) {
-      const check = validateDxfContent(content)
-      valid = valid && check.valid
-      errors.push(...check.errors)
-      layers = check.layers
-    }
-
-    // Génération d'une géométrie simulée (polygon aléatoire autour de Lomé)
-    const lat = 6.1 + (Math.random() - 0.5) * 0.3
-    const lng = 1.25 + (Math.random() - 0.5) * 0.3
-    const size = 0.003 + Math.random() * 0.005
-    const points: [number, number][] = []
-    for (let i = 0; i <= 4; i++) {
-      const angle = (i / 4) * 2 * Math.PI
-      points.push([lng + Math.cos(angle) * size, lat + Math.sin(angle) * size])
-    }
-    const geometry = JSON.stringify({ type: 'Polygon', coordinates: [points] })
-
+    // ── Sauvegarder le DXF ──
     const dxf = await db.dxfFile.create({
       data: {
         dossierId: id,
         fileName,
         fileSize: fileSize || 0,
         layers: JSON.stringify(layers),
-        coordSystem: 'WGS84 / UTM zone 31N (EPSG:32631)',
+        coordSystem: utmValid ? 'WGS84 / UTM zone 31N (EPSG:32631)' : coordSystem,
         geometry,
         valid,
         errors: errors.length ? JSON.stringify(errors) : null,
       },
     })
 
+    // ── Injecter la géométrie dans la Parcelle si DXF valide ──
+    if (valid && geometry && centerLat && centerLng) {
+      const dossier = await db.dossier.findUnique({
+        where: { id },
+        include: { operationType: true, parcelle: true },
+      })
+
+      if (dossier) {
+        const parcelleData = {
+          reference: dossier.referenceParcelle || `P-${Math.floor(10000 + Math.random() * 89999)}`,
+          superficie: areaM2 || dossier.superficie || 0,
+          commune: dossier.commune,
+          prefecture: dossier.prefecture || 'Golfe',
+          canton: dossier.canton,
+          quartier: dossier.quartier,
+          proprietaire: dossier.clientName,
+          geometry,
+          centerLat,
+          centerLng,
+          operationType: dossier.operationType?.libelle,
+          geometreId: dossier.geometreId,
+          dateOperation: new Date(),
+          statut: 'EN_ATTENTE' as string,
+          dossierId: id,
+        }
+
+        if (dossier.parcelle) {
+          // Mettre à jour la parcelle existante
+          await db.parcelle.update({
+            where: { id: dossier.parcelle.id },
+            data: parcelleData,
+          })
+        } else {
+          // Créer la parcelle
+          await db.parcelle.create({ data: parcelleData })
+        }
+      }
+    }
+
+    // ── Audit ──
     await db.auditLog.create({
       data: {
         userId: user.id,
         action: 'UPLOAD_DXF',
         entityType: 'DXF',
         entityId: dxf.id,
-        details: `Import du fichier DXF ${fileName} (${valid ? 'valide' : 'invalide'})`,
+        details: `Import DXF ${fileName} — ${valid ? 'valide UTM 32631' : 'invalide'} — ${layers.length} couches, ${vertexCount} sommets${areaM2 ? `, ${Math.round(areaM2)} m²` : ''}`,
         dossierId: id,
       },
     })
 
-    return NextResponse.json({ dxf })
+    return NextResponse.json({
+      dxf: {
+        ...dxf,
+        utmValid,
+        layers,
+        vertexCount,
+        areaM2,
+        centerLat,
+        centerLng,
+      },
+    })
   } catch (e: any) {
     console.error('DXF upload error:', e)
     return NextResponse.json({ error: 'Erreur serveur' }, { status: 500 })

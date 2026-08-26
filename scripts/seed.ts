@@ -25,13 +25,18 @@ async function main() {
   // 2. TYPES DE DOCUMENTS
   // ============================================================
   const docs = [
-    { code: 'IDENTITE', libelle: 'Pièce d\'identité', obligatoire: true },
-    { code: 'CERTIFICAT', libelle: 'Certificat', obligatoire: false },
-    { code: 'TITRE_FONCIER', libelle: 'Titre foncier', obligatoire: true },
-    { code: 'ACTE_PROPRIETE', libelle: 'Acte de propriété', obligatoire: true },
-    { code: 'PLAN', libelle: 'Plan', obligatoire: true },
-    { code: 'JUSTIFICATIF', libelle: 'Justificatif de paiement', obligatoire: false },
-    { code: 'AUTRE', libelle: 'Autre document', obligatoire: false },
+    { code: 'RECU_VENTE', libelle: 'Reçu de vente', description: 'Reçu de vente du terrain ou acte de vente', obligatoire: true },
+    { code: 'PLAN_PROJET', libelle: 'Plan de projet / Plan de situation', description: 'Plan de situation ou plan de masse du projet', obligatoire: true },
+    { code: 'MANDAT', libelle: 'Mandat de géomètre', description: 'Mandat ou procuration donnée au géomètre agréé', obligatoire: true },
+    { code: 'IDENTITE', libelle: "Pièce d'identité", description: "Carte nationale d'identité ou passeport du propriétaire", obligatoire: true },
+    { code: 'TITRE_FONCIER', libelle: 'Titre foncier', description: 'Titre de propriété foncière existant', obligatoire: false },
+    { code: 'ACTE_PROPRIETE', libelle: 'Acte de propriété', description: 'Acte notarié de propriété ou certificat de propriété', obligatoire: false },
+    { code: 'CERTIFICAT_URBANISME', libelle: 'Certificat d\'urbanisme', description: 'Certificat d\'urbanisme délivré par la mairie', obligatoire: false },
+    { code: 'PLAN_BORNAGE', libelle: 'Plan de bornage antérieur', description: 'Plan de bornage existant le cas échéant', obligatoire: false },
+    { code: 'JUSTIFICATIF_DOMICILE', libelle: 'Justificatif de domicile', description: 'Facture d\'eau, d\'électricité ou quittance de loyer', obligatoire: false },
+    { code: 'ATTESTATION_NON_CONSTRUCTION', libelle: 'Attestation de non-construction', description: 'Attestation certifiant l\'absence de construction illégale', obligatoire: false },
+    { code: 'NIF', libelle: 'NIF (Numéro d\'Identification Fiscale)', description: 'Document justifiant le NIF du propriétaire', obligatoire: false },
+    { code: 'AUTRE', libelle: 'Autre document', description: 'Tout autre document jugé utile au dossier', obligatoire: false },
   ]
   const docMap: Record<string, any> = {}
   for (const d of docs) {

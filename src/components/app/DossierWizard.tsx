@@ -12,7 +12,8 @@ import { Badge } from '@/components/ui/badge'
 import { useToast } from '@/hooks/use-toast'
 import {
   ArrowLeft, ArrowRight, Check, Upload, FileText, MapPin, User, FileCheck, Send, Loader2,
-  Building2, Map as MapIcon, CheckCircle2, AlertCircle, Layers,
+  Building2, Map as MapIcon, CheckCircle2, AlertCircle, Layers, AlertTriangle, XCircle,
+  FileUp, Info, RefreshCw, Eye,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -61,34 +62,69 @@ export function DossierWizard() {
     ]).then(([g, o]) => {
       setGeometres(g.geometres || [])
       setOperations((o.operations || []).filter((op: any) => op.active))
-      setDocTypes((o.documents || []).filter((d: any) => d.obligatoire).slice(0, 5))
+      setDocTypes(o.documents || [])
     })
   }, [])
 
   function next() { setStep((s) => Math.min(s + 1, STEPS.length - 1)) }
   function prev() { setStep((s) => Math.max(s - 1, 0)) }
 
-  function addDocument(docType: any) {
-    setDocuments([...documents, {
-      documentTypeId: docType.id,
-      nom: `${docType.libelle}`,
-      fileName: `${docType.code.toLowerCase()}_${Date.now()}.pdf`,
-      fileSize: 50000 + Math.floor(Math.random() * 500000),
-      mimeType: 'application/pdf',
-      url: `/uploads/${docType.code.toLowerCase()}_${Date.now()}.pdf`,
-      docType,
-    }])
+  function toggleDocument(docType: any) {
+    const exists = documents.find((d) => d.documentTypeId === docType.id)
+    if (exists) {
+      setDocuments(documents.filter((d) => d.documentTypeId !== docType.id))
+    } else {
+      setDocuments([...documents, {
+        documentTypeId: docType.id,
+        nom: `${docType.libelle}`,
+        fileName: `${docType.code.toLowerCase()}_${Date.now()}.pdf`,
+        fileSize: 50000 + Math.floor(Math.random() * 500000),
+        mimeType: 'application/pdf',
+        url: `/uploads/${docType.code.toLowerCase()}_${Date.now()}.pdf`,
+        docType,
+      }])
+    }
+  }
+
+  function removeDocument(docTypeId: string) {
+    setDocuments(documents.filter((d) => d.documentTypeId !== docTypeId))
   }
 
   async function handleDxfUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
     setDxfFile(file)
-    // Lecture du contenu pour validation
-    const text = await file.text()
-    setDxfValidation({ loading: true })
-    // Simuler validation côté serveur
-    setDxfValidation({ loading: false })
+    setDxfValidation({ loading: true, valid: false, errors: [], warnings: [], coordSystem: '', layers: [], vertexCount: 0, areaM2: null, center: null })
+
+    // Envoyer le contenu au serveur pour validation réelle
+    try {
+      const text = await file.text()
+      // Validation côté serveur (API DXF)
+      const res = await fetch('/api/dxf/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text.slice(0, 500000), fileName: file.name, fileSize: file.size }),
+      })
+      const data = await res.json()
+      setDxfValidation({
+        loading: false,
+        valid: data.valid,
+        errors: data.errors || [],
+        warnings: data.warnings || [],
+        coordSystem: data.coordinateSystem || '',
+        layers: data.layers || [],
+        vertexCount: data.vertexCount || 0,
+        areaM2: data.areaM2 || null,
+        center: data.centerLat && data.centerLng ? { lat: data.centerLat, lng: data.centerLng } : null,
+      })
+    } catch {
+      setDxfValidation({ loading: false, valid: false, errors: ['Erreur lors de la validation du fichier'], warnings: [], coordSystem: '', layers: [], vertexCount: 0, areaM2: null, center: null })
+    }
+  }
+
+  function clearDxf() {
+    setDxfFile(null)
+    setDxfValidation(null)
   }
 
   async function submit(finalSubmit = false) {
@@ -117,18 +153,26 @@ export function DossierWizard() {
         })
       }
 
-      // 3. Importer le DXF
+      // 3. Importer le DXF (envoyer le contenu complet pour parsing UTM 32631)
       if (dxfFile) {
         const text = await dxfFile.text()
-        await fetch(`/api/dossiers/${dossierId}/dxf`, {
+        const dxfRes = await fetch(`/api/dossiers/${dossierId}/dxf`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             fileName: dxfFile.name,
             fileSize: dxfFile.size,
-            content: text.slice(0, 10000),
+            content: text,
           }),
         })
+        const dxfData = await dxfRes.json()
+        if (!dxfRes.ok || !dxfData.dxf?.valid) {
+          toast({
+            title: 'DXF non conforme',
+            description: dxfData.dxf?.errors?.join(', ') || 'Le fichier DXF n\'est pas en UTM 32631',
+            variant: 'destructive',
+          })
+        }
       }
 
       // 4. Soumettre si demandé
@@ -274,36 +318,111 @@ export function DossierWizard() {
             <div className="space-y-4">
               <div>
                 <h3 className="font-semibold text-lg mb-1">Pièces justificatives</h3>
-                <p className="text-sm text-slate-500">Ajoutez les documents requis pour ce type d'opération.</p>
+                <p className="text-sm text-slate-500">Sélectionnez les pièces à fournir pour votre dossier. Les pièces obligatoires sont marquées d'une étoile.</p>
               </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {docTypes.map((dt) => (
-                  <button
-                    key={dt.id}
-                    onClick={() => addDocument(dt)}
-                    disabled={documents.some((d) => d.documentTypeId === dt.id)}
-                    className="flex items-center gap-3 p-3 rounded-lg border border-slate-200 hover:border-emerald-300 hover:bg-emerald-50 text-left transition disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <div className="w-9 h-9 bg-slate-100 rounded-lg flex items-center justify-center">
-                      {documents.some((d) => d.documentTypeId === dt.id) ? <Check className="w-4 h-4 text-emerald-600" /> : <Upload className="w-4 h-4 text-slate-500" />}
-                    </div>
-                    <div className="flex-1">
-                      <div className="font-medium text-sm">{dt.libelle} {dt.obligatoire && <Badge variant="destructive" className="text-[9px] ml-1">Obligatoire</Badge>}</div>
-                      <div className="text-xs text-slate-500">{dt.code}</div>
-                    </div>
-                  </button>
-                ))}
+
+              {/* Pièces obligatoires */}
+              <div>
+                <div className="flex items-center gap-2 mb-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-500" />
+                  <span className="text-sm font-semibold text-amber-700">Pièces obligatoires</span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {docTypes.filter((dt: any) => dt.obligatoire).map((dt: any) => {
+                    const selected = documents.some((d) => d.documentTypeId === dt.id)
+                    return (
+                      <button
+                        key={dt.id}
+                        onClick={() => toggleDocument(dt)}
+                        className={cn(
+                          'flex items-center gap-3 p-3 rounded-lg border-2 text-left transition',
+                          selected
+                            ? 'border-emerald-500 bg-emerald-50'
+                            : 'border-slate-200 hover:border-amber-300 hover:bg-amber-50/50'
+                        )}
+                      >
+                        <div className={cn(
+                          'w-9 h-9 rounded-lg flex items-center justify-center shrink-0',
+                          selected ? 'bg-emerald-500 text-white' : 'bg-amber-100 text-amber-600'
+                        )}>
+                          {selected ? <Check className="w-4 h-4" /> : <span className="text-xs font-bold">*</span>}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="font-medium text-sm">{dt.libelle}</div>
+                          <div className="text-xs text-slate-500 truncate">{dt.description || dt.code}</div>
+                        </div>
+                        {selected && <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />}
+                      </button>
+                    )
+                  })}
+                </div>
               </div>
+
+              {/* Pièces facultatives */}
+              <div>
+                <div className="flex items-center gap-2 mb-2">
+                  <FileText className="w-4 h-4 text-slate-400" />
+                  <span className="text-sm font-semibold text-slate-600">Pièces facultatives</span>
+                  <span className="text-xs text-slate-400">(selon le type d'opération)</span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {docTypes.filter((dt: any) => !dt.obligatoire).map((dt: any) => {
+                    const selected = documents.some((d) => d.documentTypeId === dt.id)
+                    return (
+                      <button
+                        key={dt.id}
+                        onClick={() => toggleDocument(dt)}
+                        className={cn(
+                          'flex items-center gap-3 p-3 rounded-lg border text-left transition',
+                          selected
+                            ? 'border-emerald-500 bg-emerald-50'
+                            : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                        )}
+                      >
+                        <div className={cn(
+                          'w-9 h-9 rounded-lg flex items-center justify-center shrink-0',
+                          selected ? 'bg-emerald-500 text-white' : 'bg-slate-100 text-slate-500'
+                        )}>
+                          {selected ? <Check className="w-4 h-4" /> : <Upload className="w-4 h-4" />}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="font-medium text-sm">{dt.libelle}</div>
+                          <div className="text-xs text-slate-500 truncate">{dt.description || dt.code}</div>
+                        </div>
+                        {selected && <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Résumé des pièces sélectionnées */}
               {documents.length > 0 && (
                 <div className="space-y-2">
-                  <div className="text-sm font-medium text-slate-700">Documents ajoutés ({documents.length})</div>
-                  {documents.map((d, i) => (
-                    <div key={i} className="flex items-center gap-2 p-2 rounded-lg bg-slate-50 border border-slate-200">
-                      <FileCheck className="w-4 h-4 text-emerald-600" />
-                      <span className="text-sm flex-1">{d.nom}</span>
-                      <Button size="sm" variant="ghost" onClick={() => setDocuments(documents.filter((_, j) => j !== i))}>Retirer</Button>
-                    </div>
-                  ))}
+                  <div className="text-sm font-medium text-slate-700">
+                    Pièces sélectionnées ({documents.length})
+                    <span className="ml-2 text-xs text-slate-400">
+                      {docTypes.filter((d: any) => d.obligatoire).length > 0 && (
+                        <>
+                          — {documents.filter((d) => d.docType?.obligatoire).length}/{docTypes.filter((d: any) => d.obligatoire).length} obligatoires
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div className="grid gap-1.5">
+                    {documents.map((d) => (
+                      <div key={d.documentTypeId} className="flex items-center gap-2 p-2 rounded-lg bg-slate-50 border border-slate-200">
+                        {d.docType?.obligatoire
+                          ? <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                          : <FileCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        }
+                        <span className="text-sm flex-1">{d.nom}</span>
+                        <Button size="sm" variant="ghost" className="text-slate-400 hover:text-red-500 h-7" onClick={() => removeDocument(d.documentTypeId)}>
+                          <XCircle className="w-4 h-4" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -314,40 +433,161 @@ export function DossierWizard() {
             <div className="space-y-4">
               <div>
                 <h3 className="font-semibold text-lg mb-1">Import du fichier DXF</h3>
-                <p className="text-sm text-slate-500">Importez le plan parcellaire au format DXF.</p>
+                <p className="text-sm text-slate-500">Importez le plan parcellaire au format DXF. Le fichier doit être en <strong>UTM 32631</strong> (WGS 84 / UTM zone 31N).</p>
               </div>
-              <label className="block">
-                <div className={cn(
-                  'border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition',
-                  dxfFile ? 'border-emerald-400 bg-emerald-50' : 'border-slate-300 hover:border-emerald-400 hover:bg-emerald-50/50'
-                )}>
-                  {dxfFile ? (
-                    <>
-                      <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto mb-2" />
+
+              {/* Zone d'upload */}
+              {!dxfFile ? (
+                <label className="block">
+                  <div className="border-2 border-dashed border-slate-300 rounded-lg p-8 text-center cursor-pointer hover:border-emerald-400 hover:bg-emerald-50/50 transition">
+                    <FileUp className="w-10 h-10 text-slate-400 mx-auto mb-2" />
+                    <div className="font-medium text-slate-700">Cliquez pour sélectionner un fichier .dxf</div>
+                    <div className="text-xs text-slate-500 mt-1">Taille maximale : 50 Mo</div>
+                  </div>
+                  <input type="file" accept=".dxf" className="hidden" onChange={handleDxfUpload} />
+                </label>
+              ) : (
+                <div className="space-y-3">
+                  {/* Fichier uploadé */}
+                  <div className={cn(
+                    'flex items-center gap-3 p-4 rounded-lg border-2',
+                    dxfValidation?.valid ? 'border-emerald-400 bg-emerald-50' : dxfValidation?.loading ? 'border-sky-400 bg-sky-50' : 'border-red-400 bg-red-50'
+                  )}>
+                    {dxfValidation?.loading ? (
+                      <Loader2 className="w-8 h-8 text-sky-600 animate-spin shrink-0" />
+                    ) : dxfValidation?.valid ? (
+                      <CheckCircle2 className="w-8 h-8 text-emerald-600 shrink-0" />
+                    ) : (
+                      <XCircle className="w-8 h-8 text-red-600 shrink-0" />
+                    )}
+                    <div className="flex-1 min-w-0">
                       <div className="font-medium text-slate-900">{dxfFile.name}</div>
-                      <div className="text-xs text-slate-500 mt-1">{(dxfFile.size / 1024).toFixed(1)} Ko</div>
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="w-10 h-10 text-slate-400 mx-auto mb-2" />
-                      <div className="font-medium text-slate-700">Cliquez pour sélectionner un fichier .dxf</div>
-                      <div className="text-xs text-slate-500 mt-1">Taille maximale : 50 Mo</div>
-                    </>
+                      <div className="text-xs text-slate-500">{(dxfFile.size / 1024).toFixed(1)} Ko</div>
+                    </div>
+                    <Button size="sm" variant="ghost" className="text-slate-400 hover:text-red-500" onClick={clearDxf}>
+                      <RefreshCw className="w-4 h-4" />
+                    </Button>
+                  </div>
+
+                  {/* Résultats de la validation */}
+                  {dxfValidation && !dxfValidation.loading && (
+                    <div className="space-y-3">
+                      {/* Système de coordonnées */}
+                      <div className={cn(
+                        'flex items-center gap-3 p-3 rounded-lg border',
+                        dxfValidation.utmValid ? 'border-emerald-200 bg-emerald-50' : 'border-red-200 bg-red-50'
+                      )}>
+                        {dxfValidation.utmValid
+                          ? <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                          : <XCircle className="w-5 h-5 text-red-600" />
+                        }
+                        <div>
+                          <div className="text-sm font-medium">{dxfValidation.coordSystem || 'Système non détecté'}</div>
+                          <div className="text-xs text-slate-500">
+                            {dxfValidation.utmValid
+                              ? 'Coordonnées valides en UTM Zone 31N'
+                              : 'Le fichier doit être en UTM 32631 (X: 100 000 - 1 000 000, Y: 0 - 1 500 000)'
+                            }
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Infos extraites */}
+                      {dxfValidation.valid && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div className="bg-white rounded-lg border border-slate-200 p-3 text-center">
+                            <div className="text-xs text-slate-500">Sommets</div>
+                            <div className="text-lg font-bold text-emerald-700">{dxfValidation.vertexCount}</div>
+                          </div>
+                          <div className="bg-white rounded-lg border border-slate-200 p-3 text-center">
+                            <div className="text-xs text-slate-500">Superficie</div>
+                            <div className="text-lg font-bold text-emerald-700">{dxfValidation.areaM2 ? `${Math.round(dxfValidation.areaM2)} m²` : '-'}</div>
+                          </div>
+                          <div className="bg-white rounded-lg border border-slate-200 p-3 text-center">
+                            <div className="text-xs text-slate-500">Couches</div>
+                            <div className="text-lg font-bold text-emerald-700">{dxfValidation.layers.length}</div>
+                          </div>
+                          <div className="bg-white rounded-lg border border-slate-200 p-3 text-center">
+                            <div className="text-xs text-slate-500">Centre</div>
+                            <div className="text-sm font-bold text-emerald-700">
+                              {dxfValidation.center
+                                ? `${dxfValidation.center.lat.toFixed(4)}, ${dxfValidation.center.lng.toFixed(4)}`
+                                : '-'
+                              }
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Couches détectées */}
+                      {dxfValidation.layers.length > 0 && (
+                        <div className="bg-white rounded-lg border border-slate-200 p-3">
+                          <div className="text-xs font-medium text-slate-500 mb-1.5">Couches DXF détectées</div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {dxfValidation.layers.map((l: string) => (
+                              <Badge key={l} variant="outline" className="text-xs font-mono">{l}</Badge>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Erreurs */}
+                      {dxfValidation.errors.length > 0 && (
+                        <div className="bg-red-50 border border-red-200 rounded-lg p-3">
+                          <div className="flex items-center gap-2 text-sm font-medium text-red-700 mb-1.5">
+                            <AlertCircle className="w-4 h-4" /> Erreurs détectées
+                          </div>
+                          <ul className="text-xs text-red-600 space-y-1 list-disc list-inside">
+                            {dxfValidation.errors.map((err: string, i: number) => <li key={i}>{err}</li>)}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Avertissements */}
+                      {dxfValidation.warnings.length > 0 && (
+                        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3">
+                          <div className="flex items-center gap-2 text-sm font-medium text-amber-700 mb-1.5">
+                            <AlertTriangle className="w-4 h-4" /> Avertissements
+                          </div>
+                          <ul className="text-xs text-amber-600 space-y-1 list-disc list-inside">
+                            {dxfValidation.warnings.map((w: string, i: number) => <li key={i}>{w}</li>)}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Info parcelle auto-créée */}
+                      {dxfValidation.valid && (
+                        <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 flex gap-2">
+                          <Info className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                          <div className="text-xs text-emerald-700">
+                            La géométrie du DXF sera automatiquement injectée dans la parcelle et sera visible sur le géoportail après validation par le géomètre.
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   )}
+
+                  {/* Re-upload */}
+                  <label className="block">
+                    <div className="border border-dashed border-slate-300 rounded-lg p-3 text-center cursor-pointer hover:border-emerald-400 hover:bg-slate-50 transition">
+                      <div className="text-xs text-slate-500">Cliquer pour remplacer le fichier DXF</div>
+                    </div>
+                    <input type="file" accept=".dxf" className="hidden" onChange={handleDxfUpload} />
+                  </label>
                 </div>
-                <input type="file" accept=".dxf" className="hidden" onChange={handleDxfUpload} />
-              </label>
+              )}
+
+              {/* Rappel des exigences */}
               <div className="bg-blue-50 border border-blue-200 rounded-lg p-3">
                 <div className="flex items-center gap-2 text-sm font-medium text-blue-700 mb-2">
-                  <Layers className="w-4 h-4" /> Contrôles automatiques effectués
+                  <Layers className="w-4 h-4" /> Exigences du fichier DXF
                 </div>
                 <ul className="text-xs text-blue-600 space-y-1 list-disc list-inside">
-                  <li>✓ Extension du fichier (.dxf)</li>
-                  <li>✓ Taille du fichier (max 50 Mo)</li>
-                  <li>✓ Structure des sections SECTION/ENTITIES</li>
-                  <li>✓ Présence des couches (PARCELLE, BORNES, TEXTE, LIMITES)</li>
-                  <li>✓ Système de coordonnées (WGS84 / UTM zone 31N)</li>
-                  <li>✓ Validité de la géométrie</li>
+                  <li>Format DXF (AutoCAD)</li>
+                  <li>Coordonnées en <strong>UTM 32631</strong> (WGS 84 / UTM zone 31N)</li>
+                  <li>Entités géométriques : LWPOLYLINE, POLYLINE ou LINE</li>
+                  <li>Couches recommandées : PARCELLE, LIMITES, BORNES, TEXTE</li>
+                  <li>Polygone fermé représentant la parcelle</li>
                 </ul>
               </div>
             </div>
